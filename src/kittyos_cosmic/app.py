@@ -6,6 +6,8 @@ import threading
 import ast
 import inspect
 import importlib.util
+import secrets
+import ipaddress
 from datetime import datetime
 from dataclasses import asdict
 from pathlib import Path
@@ -41,13 +43,19 @@ except ImportError:
     print_error("Flask-SocketIO not available. Install with: pip install flask-socketio")
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'kittysploit-secret-key-change-me'
+app.config['SECRET_KEY'] = os.environ.get(
+    'KITTYCOSMIC_SECRET_KEY',
+    secrets.token_hex(32)
+)
 
 # Initialize SocketIO
 if SOCKETIO_AVAILABLE:
-    socketio = SocketIO(app, cors_allowed_origins="*")
+    cors_origins = os.environ.get('KITTYCOSMIC_CORS_ORIGINS', '*')
+    socketio = SocketIO(app, cors_allowed_origins=cors_origins)
 else:
     socketio = None
+
+_is_debug = os.environ.get("KITTYCOSMIC_DEBUG", "").lower() in ("1", "true", "yes")
 
 # Global Framework Instance
 framework = None
@@ -411,6 +419,63 @@ def start_collab_server():
         print_error(f"Failed to start KittyCollab server: {e}")
         import traceback
         traceback.print_exc()
+
+_API_KEY = os.environ.get('KITTYCOSMIC_API_KEY', '').strip()
+_require_auth = bool(_API_KEY)
+
+_AUTH_EXEMPT_PATHS = frozenset([
+    '/api/health',
+    '/static/',
+    '/favicon.ico',
+])
+
+
+def _is_auth_exempt(path: str) -> bool:
+    for prefix in _AUTH_EXEMPT_PATHS:
+        if path == prefix or (prefix.endswith('/') and path.startswith(prefix)):
+            return True
+    return False
+
+
+@app.before_request
+def _check_api_key():
+    if not _require_auth or request.method == 'OPTIONS':
+        return None
+    if _is_auth_exempt(request.path):
+        return None
+    auth_header = request.headers.get('Authorization', '')
+    if auth_header.startswith('Bearer '):
+        token = auth_header[7:]
+    else:
+        token = request.headers.get('X-API-Key', '')
+    if not secrets.compare_digest(token, _API_KEY):
+        return jsonify({'error': 'Unauthorized', 'message': 'Valid API key required'}), 401
+    return None
+
+
+_PRIVATE_IP_RANGES = [
+    ipaddress.ip_network('10.0.0.0/8'),
+    ipaddress.ip_network('172.16.0.0/12'),
+    ipaddress.ip_network('192.168.0.0/16'),
+    ipaddress.ip_network('127.0.0.0/8'),
+    ipaddress.ip_network('169.254.0.0/16'),
+    ipaddress.ip_network('0.0.0.0/8'),
+]
+
+
+def _is_private_host(hostname: str) -> bool:
+    if not hostname or not hostname.strip():
+        return True
+    hostname = hostname.strip()
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        return hostname.lower() in ('localhost', 'metadata.google.internal')
+    return any(addr in net for net in _PRIVATE_IP_RANGES)
+
+
+def _resolve_filename(filename: str) -> str:
+    return os.path.basename(str(filename or '').strip())
 
 @app.route('/')
 def index():
@@ -1258,7 +1323,14 @@ def load_python_workflow():
         if not filename:
             return jsonify({'success': False, 'error': 'Filename required'}), 400
         
+        filename = _resolve_filename(filename)
+        if not filename or not filename.endswith('.py'):
+            return jsonify({'success': False, 'error': 'Invalid filename'}), 400
+        
         file_path = os.path.join(_framework_root(), 'modules', 'workflow', filename)
+        real_base = os.path.realpath(os.path.join(_framework_root(), 'modules', 'workflow'))
+        if not os.path.realpath(file_path).startswith(real_base + os.sep):
+            return jsonify({'success': False, 'error': 'Path traversal denied'}), 403
         
         if not os.path.exists(file_path):
             return jsonify({'success': False, 'error': 'File not found'}), 404
@@ -1284,6 +1356,10 @@ def generate_python_workflow_file():
         if not workflow_data or not filename:
             return jsonify({'success': False, 'error': 'Workflow data and filename required'}), 400
         
+        filename = _resolve_filename(filename)
+        if not filename or not filename.endswith('.py'):
+            return jsonify({'success': False, 'error': 'Invalid filename'}), 400
+        
         python_code = generate_python_workflow(workflow_data)
         
         if not python_code:
@@ -1294,6 +1370,9 @@ def generate_python_workflow_file():
         os.makedirs(workflow_dir, exist_ok=True)
         
         file_path = os.path.join(workflow_dir, filename)
+        real_base = os.path.realpath(workflow_dir)
+        if not os.path.realpath(file_path).startswith(real_base + os.sep):
+            return jsonify({'success': False, 'error': 'Path traversal denied'}), 403
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(python_code)
         
@@ -5152,7 +5231,7 @@ if __name__ == '__main__':
     
     if SOCKETIO_AVAILABLE and socketio:
         print_success("Starting with WebSocket support (SocketIO)")
-        socketio.run(app, host='127.0.0.1', port=5005, debug=True, use_reloader=False)
+        socketio.run(app, host='127.0.0.1', port=5005, debug=_is_debug, use_reloader=False)
     else:
         print_info("Starting without WebSocket support")
-        app.run(host='127.0.0.1', port=5005, debug=True, use_reloader=False)
+        app.run(host='127.0.0.1', port=5005, debug=_is_debug, use_reloader=False)
