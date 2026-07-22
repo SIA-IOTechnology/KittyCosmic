@@ -141,6 +141,80 @@ framework_initialized = False
 _listener_options_cache = {}
 _listener_cache_lock = threading.Lock()
 
+# --- Safe stdout capture -----------------------------------------------------
+# KittyCosmic streams command output to web terminals by keeping the process
+# global sys.stdout set to the framework OutputHandler's StdoutRedirector.
+# Several REST routes temporarily swap sys.stdout to a StringIO to capture a
+# module's output for their JSON response. Because sys.stdout is shared across
+# every thread, overlapping/nested swaps used to restore each other's stale
+# stream, permanently leaving sys.stdout as an orphaned buffer. After that,
+# command output (scanner modules, `help`, everything run in a web terminal)
+# went to a dead buffer and never reached the browser, while direct socketio
+# messages still worked, so scans "ran" but showed no output. These helpers
+# serialize captures and always re-assert the redirector on exit.
+import io as _io
+import sys as _sys
+from contextlib import contextmanager as _contextmanager
+_stdout_capture_lock = threading.RLock()
+
+def _active_output_handler():
+    oh = output_handler
+    if not oh and framework and hasattr(framework, 'output_handler'):
+        oh = framework.output_handler
+    return oh
+
+def _install_terminal_redirector(oh):
+    from core.output_handler import StdoutRedirector, StderrRedirector
+    _sys.stdout = StdoutRedirector(oh)
+    _sys.stderr = StderrRedirector(oh)
+
+def _reassert_terminal_redirection():
+    """Re-install the OutputHandler redirector as sys.stdout/stderr when it is
+    meant to be active. Self-heals a stream previously clobbered by a capture."""
+    oh = _active_output_handler()
+    if oh is not None and getattr(oh, 'redirecting', False):
+        try:
+            from core.output_handler import StdoutRedirector
+            if not isinstance(_sys.stdout, StdoutRedirector):
+                _install_terminal_redirector(oh)
+        except Exception:
+            pass
+
+@_contextmanager
+def _safe_capture_output():
+    """Capture stdout/stderr for a REST/JSON response without permanently
+    clobbering the global terminal redirector. Serialized, and on exit always
+    re-asserts the redirector (or restores the previous streams)."""
+    out_buf, err_buf = _io.StringIO(), _io.StringIO()
+    with _stdout_capture_lock:
+        prev_out, prev_err = _sys.stdout, _sys.stderr
+        _sys.stdout, _sys.stderr = out_buf, err_buf
+        try:
+            yield out_buf, err_buf
+        finally:
+            oh = _active_output_handler()
+            if oh is not None and getattr(oh, 'redirecting', False):
+                try:
+                    _install_terminal_redirector(oh)
+                except Exception:
+                    _sys.stdout, _sys.stderr = prev_out, prev_err
+            else:
+                _sys.stdout, _sys.stderr = prev_out, prev_err
+
+# Best-effort mapping of demo/workflow module aliases to real module paths.
+_WORKFLOW_MODULE_ALIASES = {
+    'scanners/port_scan': 'auxiliary/scanner/portscan/tcp',
+    'scanner/port_scan': 'auxiliary/scanner/portscan/tcp',
+    'scanners/portscan': 'auxiliary/scanner/portscan/tcp',
+}
+
+def _resolve_workflow_module(module_path):
+    """Best-effort resolution of a workflow step module path to a real path."""
+    if not module_path:
+        return module_path
+    p = str(module_path).strip().strip('/')
+    return _WORKFLOW_MODULE_ALIASES.get(p, p)
+
 def ensure_terminal_backend():
     global command_registry, output_handler, framework
     with init_lock:
@@ -841,13 +915,48 @@ def execute_workflow_background(wf_id, exec_id, target_session, context):
                             'status': 'running'
                         })
                     
-                    # TODO: Actually execute the module here
-                    # For now, simulate execution
-                    import time
-                    time.sleep(1)  # Simulate work
-                    
-                    results[f'step_{i+1}'] = {'status': 'completed', 'output': 'Simulated execution'}
-                    logs.append(f"[{datetime.utcnow().isoformat()}] Step {step_name} completed")
+                    # Actually execute the step's module.
+                    module_path = step.get('module')
+                    options = step.get('options', {}) or {}
+                    if not module_path:
+                        results[f'step_{i+1}'] = {'status': 'skipped', 'output': 'No module specified for step'}
+                        logs.append(f"[{datetime.utcnow().isoformat()}] Step {step_name} skipped (no module)")
+                    else:
+                        resolved_path = _resolve_workflow_module(module_path)
+                        module_instance = framework.load_module(resolved_path) if resolved_path else None
+                        if not module_instance:
+                            results[f'step_{i+1}'] = {'status': 'failed', 'output': f'Module not found: {module_path}'}
+                            logs.append(f"[{datetime.utcnow().isoformat()}] Step {step_name} failed (module not found: {module_path})")
+                        else:
+                            if isinstance(options, dict):
+                                for opt_name, opt_value in options.items():
+                                    try:
+                                        if hasattr(module_instance, 'set_option'):
+                                            module_instance.set_option(opt_name, opt_value)
+                                        else:
+                                            setattr(module_instance, opt_name, opt_value)
+                                    except Exception:
+                                        pass
+                            module_instance.framework = framework
+                            framework.current_module = module_instance
+                            run_result = None
+                            with _safe_capture_output() as (out_buf, err_buf):
+                                try:
+                                    if hasattr(framework, 'execute_module'):
+                                        run_result = framework.execute_module(use_runtime_kernel=True)
+                                    else:
+                                        run_result = module_instance.run()
+                                except Exception as run_err:
+                                    err_buf.write(f"{run_err}\n")
+                            out_text = out_buf.getvalue()
+                            err_text = err_buf.getvalue()
+                            combined = out_text + (f"\n[stderr]\n{err_text}" if err_text.strip() else "")
+                            results[f'step_{i+1}'] = {
+                                'status': 'completed',
+                                'output': combined.strip() or (str(run_result) if run_result is not None else 'Completed'),
+                                'result': str(run_result) if run_result is not None else None,
+                            }
+                            logs.append(f"[{datetime.utcnow().isoformat()}] Step {step_name} completed")
             
             # Update execution record
             exec_record.status = 'completed'
@@ -2990,10 +3099,7 @@ def run_module(sid):
         import sys
         from contextlib import redirect_stdout, redirect_stderr
         
-        output_buffer = io.StringIO()
-        error_buffer = io.StringIO()
-        
-        with redirect_stdout(output_buffer), redirect_stderr(error_buffer):
+        with _safe_capture_output() as (output_buffer, error_buffer):
             try:
                 # Use runtime kernel for better execution context
                 result = framework.execute_module(use_runtime_kernel=True)
@@ -3930,10 +4036,7 @@ def generate_backdoor():
             import sys
             from contextlib import redirect_stdout, redirect_stderr
             
-            output_buffer = io.StringIO()
-            error_buffer = io.StringIO()
-            
-            with redirect_stdout(output_buffer), redirect_stderr(error_buffer):
+            with _safe_capture_output() as (output_buffer, error_buffer):
                 try:
                     result = framework.execute_module(use_runtime_kernel=True)
                     output = output_buffer.getvalue()
@@ -4595,44 +4698,32 @@ def execute_interpreter_code():
         
         interpreter = execute_interpreter_code.interpreters[session_id]
         
-        # Redirect stdout and stderr
-        import io
-        import sys
-        stdout = io.StringIO()
-        stderr = io.StringIO()
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
-        sys.stdout = stdout
-        sys.stderr = stderr
-        
-        try:
-            # Execute code
-            result = interpreter.runsource(code)
-            
-            # Get outputs
-            output = stdout.getvalue()
-            error = stderr.getvalue()
-            
-            return jsonify({
-                'output': output,
-                'error': error if error else None,
-                'result': None,  # runsource returns bool, not a result value
-                'success': result is not False
-            })
-        except Exception as e:
-            import traceback
-            error_output = traceback.format_exc()
-            return jsonify({
-                'output': '',
-                'error': str(e),
-                'traceback': error_output,
-                'success': False
-            }), 500
-        finally:
-            # Restore stdout and stderr
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
-            
+        # Redirect stdout/stderr safely (without clobbering the terminal redirector)
+        with _safe_capture_output() as (stdout, stderr):
+            try:
+                # Execute code
+                result = interpreter.runsource(code)
+
+                # Get outputs
+                output = stdout.getvalue()
+                error = stderr.getvalue()
+
+                return jsonify({
+                    'output': output,
+                    'error': error if error else None,
+                    'result': None,  # runsource returns bool, not a result value
+                    'success': result is not False
+                })
+            except Exception as e:
+                import traceback
+                error_output = traceback.format_exc()
+                return jsonify({
+                    'output': stdout.getvalue(),
+                    'error': str(e),
+                    'traceback': error_output,
+                    'success': False
+                }), 500
+
     except Exception as e:
         print_error(f"Error executing interpreter code: {e}")
         import traceback
@@ -4658,26 +4749,25 @@ def terminal_exec():
         import sys
         from contextlib import redirect_stdout, redirect_stderr
         
-        output_buffer = io.StringIO()
-        
-        # Execute command and capture output
-        try:
-            with redirect_stdout(output_buffer), redirect_stderr(output_buffer):
-                # Parse command
-                cmd_parts = command.split()
-                if cmd_parts:
-                    cmd = cmd_parts[0]
-                    args = cmd_parts[1:] if len(cmd_parts) > 1 else []
-                else:
-                    cmd = command
-                    args = []
-                
-                # Execute
+        # Execute command and capture output (safely, without clobbering the
+        # terminal streaming redirector).
+        output = ''
+        with _safe_capture_output() as (output_buffer, error_buffer):
+            # Parse command
+            cmd_parts = command.split()
+            if cmd_parts:
+                cmd = cmd_parts[0]
+                args = cmd_parts[1:] if len(cmd_parts) > 1 else []
+            else:
+                cmd = command
+                args = []
+
+            # Execute
+            try:
                 command_registry.execute_command(cmd, args, framework=framework)
-        except Exception as e:
-            output_buffer.write(f"Error: {e}\n")
-        
-        output = output_buffer.getvalue()
+            except Exception as e:
+                error_buffer.write(f"Error: {e}\n")
+            output = output_buffer.getvalue() + error_buffer.getvalue()
         
         return jsonify({
             'success': True,
@@ -5033,11 +5123,8 @@ def start_docker_environment(env_name):
         import sys
         from contextlib import redirect_stdout, redirect_stderr
         
-        output_buffer = io.StringIO()
-        error_buffer = io.StringIO()
-        
         try:
-            with redirect_stdout(output_buffer), redirect_stderr(error_buffer):
+            with _safe_capture_output() as (output_buffer, error_buffer):
                 if hasattr(module_instance, 'run'):
                     result = module_instance.run()
                 elif hasattr(module_instance, 'execute'):
@@ -5997,7 +6084,10 @@ if SOCKETIO_AVAILABLE:
                     if handler_to_use:
                         handler_to_use.set_thread_context(sess_id)
                     
-                    # Execute command
+                    # Execute command. Re-assert the terminal redirector first so
+                    # this command's output streams back to the web session even if
+                    # a concurrent REST capture transiently swapped sys.stdout.
+                    _reassert_terminal_redirection()
                     command_registry.execute_command(cmd, args, framework=framework)
                 except Exception as e:
                     error_msg = f"Error: {e}\r\n"
@@ -6065,7 +6155,10 @@ if SOCKETIO_AVAILABLE:
                             handler_to_use.add_callback(sess_id, session_output_callback)
                             handler_to_use.add_callback(sess_id, session_output_callback, is_stderr=True)
                     
-                    # Execute command
+                    # Execute command. Re-assert the terminal redirector first so
+                    # this command's output streams back to the web session even if
+                    # a concurrent REST capture transiently swapped sys.stdout.
+                    _reassert_terminal_redirection()
                     command_registry.execute_command(cmd, args, framework=framework)
                 except Exception as e:
                     error_msg = f"Error: {e}\r\n"
